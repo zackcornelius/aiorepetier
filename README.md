@@ -54,6 +54,6 @@ uv build
 
 This repository uses **Conventional Commits** (`feat:`, `fix:`, `feat!:`) with `release-please` and **PyPI Trusted Publishing (OIDC)**:
 
-1. On PyPI, register a pending Trusted Publisher for `aiorepetier` pointing to your GitHub repo, workflow `publish.yml`, and environment `pypi`.
+1. On PyPI, register a pending Trusted Publisher for `aiorepetier` pointing to your GitHub repo, workflow `release-please.yml`, and environment `pypi`.
 2. In GitHub repo settings, create an environment named `pypi` and enable **Allow GitHub Actions to create and approve pull requests** under **Settings → Actions → General**.
 3. Merging conventional commits into `main` automatically opens/updates a Release PR; merging that PR tags the release, updates `CHANGELOG.md`, and publishes to PyPI.
