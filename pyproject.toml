@@ -15,7 +15,7 @@ authors = [
 ]
 keywords = ["repetier", "repetier-server", "3d-printing", "websocket", "aiohttp", "asyncio", "home-assistant"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Framework :: AsyncIO",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",

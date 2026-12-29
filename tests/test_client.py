@@ -13,7 +13,7 @@ from aiorepetier import (
     RepetierConnectionError,
     RepetierResponseError,
 )
-from aiorepetier.client import _extract_webcams
+from aiorepetier.client import _extract_webcams, _sanitize_url
 
 from .conftest import TEST_API_KEY, TEST_SERVER_UUID, FakeRepetierServer
 
@@ -58,7 +58,7 @@ async def test_connect_refresh_and_context_manager(
         assert harness.received_commands
 
 
-async def test_injected_session_not_closed(
+async def test_injected_session_not_closed_and_closed_raises(
     fake_server: tuple[FakeRepetierServer, str, int],
 ) -> None:
     _, host, port = fake_server
@@ -75,6 +75,10 @@ async def test_injected_session_not_closed(
         await client.async_close()
         assert not client.connected
         assert not session.closed
+
+    # After external session is closed, client refuses to create an unmanaged one
+    with pytest.raises(RepetierConnectionError, match="closed"):
+        await client.async_get_server_info()
 
 
 async def test_control_commands_and_webcam_snapshot(
@@ -116,10 +120,16 @@ async def test_control_commands_and_webcam_snapshot(
         ]
 
         assert client.get_webcam_stream_url("Cr10", cam_index=0) == (
-            f"{client.http_base_url}/printer/cammjpg/Cr10?cam=0&apikey={TEST_API_KEY}"
+            f"{client.http_base_url}/printer/cammjpg/Cr10?cam=0"
         )
+        assert client.get_webcam_snapshot_url("My Printer", cam_index=1) == (
+            f"{client.http_base_url}/printer/camjpg/My%20Printer?cam=1"
+        )
+        assert TEST_API_KEY not in client.get_webcam_stream_url("Cr10")
+        assert client.auth_headers == {"x-api-key": TEST_API_KEY}
         image = await client.async_get_printer_webcam_snapshot("Cr10")
         assert image == harness.webcam_bytes
+        assert harness.last_webcam_headers.get("x-api-key") == TEST_API_KEY
 
 
 async def test_authentication_errors(
@@ -255,6 +265,22 @@ async def test_connection_failure_on_unreachable_port() -> None:
         await client.async_get_server_info()
     with pytest.raises(RepetierConnectionError):
         await client.async_connect()
-    with pytest.raises(RepetierConnectionError):
-        await client.async_fetch_webcam_snapshot("http://127.0.0.1:1/snap.jpg")
+    with pytest.raises(RepetierConnectionError) as exc_info:
+        await client.async_fetch_webcam_snapshot(
+            f"http://user:pass@127.0.0.1:1/snap.jpg?apikey={TEST_API_KEY}"
+        )
+    assert TEST_API_KEY not in str(exc_info.value)
+    assert "pass" not in str(exc_info.value)
     await client.async_close()
+
+
+def test_ipv6_and_url_sanitization() -> None:
+    client = RepetierClient("[2001:db8::1]", port=3344, api_key=TEST_API_KEY)
+    assert client.host == "2001:db8::1"
+    assert client.http_base_url == "http://[2001:db8::1]:3344"
+    assert _sanitize_url("http://u:p@host:8080/cam?token=secret") == (
+        "http://host:8080/cam"
+    )
+    assert _sanitize_url("http://[::1") == "<invalid-url>"
+    assert not client._is_same_origin("http://other-host:8080/snap.jpg")
+    assert not client._is_same_origin("http://[::1")

@@ -7,8 +7,10 @@ import json
 import logging
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Self
+from urllib.parse import quote
 
 import aiohttp
+from yarl import URL
 
 from .exceptions import (
     RepetierAuthenticationError,
@@ -54,12 +56,24 @@ _REFRESH_TRIGGER_EVENTS = frozenset(
 
 
 def _normalize_host(host: str) -> str:
-    """Strip scheme and trailing slashes from a host string."""
+    """Strip scheme, brackets, and trailing slashes from a host string."""
     cleaned = host.strip().rstrip("/")
     for prefix in ("https://", "http://", "wss://", "ws://"):
         if cleaned.lower().startswith(prefix):
-            return cleaned[len(prefix) :]
+            cleaned = cleaned[len(prefix) :]
+            break
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        return cleaned[1:-1]
     return cleaned
+
+
+def _sanitize_url(url: str) -> str:
+    """Remove credentials and query parameters from a URL for safe logging."""
+    try:
+        parsed = URL(url)
+    except ValueError:
+        return "<invalid-url>"
+    return str(parsed.with_user(None).with_password(None).with_query(None))
 
 
 def _extract_webcams(config_payload: Any) -> tuple[WebcamConfig, ...]:
@@ -133,10 +147,16 @@ class RepetierClient:
 
         http_scheme = "https" if use_ssl else "http"
         ws_scheme = "wss" if use_ssl else "ws"
-        self._http_base_url = f"{http_scheme}://{self._host}:{self._port}"
-        self._ws_url = f"{ws_scheme}://{self._host}:{self._port}/socket/"
+        self._base_url = URL.build(scheme=http_scheme, host=self._host, port=self._port)
+        self._http_base_url = str(self._base_url)
+        self._ws_url = str(
+            URL.build(
+                scheme=ws_scheme, host=self._host, port=self._port, path="/socket/"
+            )
+        )
 
         self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._connect_lock = asyncio.Lock()
         self._callback_id = 0
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._reader_task: asyncio.Task[None] | None = None
@@ -166,6 +186,11 @@ class RepetierClient:
         return self._http_base_url
 
     @property
+    def auth_headers(self) -> dict[str, str]:
+        """Return authentication headers for Repetier-Server HTTP requests."""
+        return {"x-api-key": self._api_key}
+
+    @property
     def connected(self) -> bool:
         """Return True if the WebSocket connection is currently open."""
         return self._ws is not None and not self._ws.closed
@@ -180,16 +205,34 @@ class RepetierClient:
         """Return a shallow copy of the current printers keyed by slug."""
         return dict(self._printers)
 
-    @property
-    def _ssl_param(self) -> bool:
-        """Return the aiohttp ssl parameter matching verify_ssl."""
-        return self._verify_ssl
+    def _ssl_kwargs(self) -> dict[str, Any]:
+        """Return ssl kwargs only for client-owned sessions so external TLS holds."""
+        if self._external_session:
+            return {}
+        return {"ssl": self._verify_ssl}
+
+    def _is_same_origin(self, url: str) -> bool:
+        """Return True if the given URL targets this Repetier-Server origin."""
+        try:
+            parsed = URL(url)
+        except ValueError:
+            return False
+        return (
+            parsed.scheme == self._base_url.scheme
+            and parsed.host == self._base_url.host
+            and parsed.port == self._base_url.port
+        )
 
     def _get_session(self) -> aiohttp.ClientSession:
-        """Return the active aiohttp ClientSession, creating one if needed."""
+        """Return the active aiohttp ClientSession, creating one if client-owned."""
+        if self._external_session:
+            if self._session is None or self._session.closed:
+                raise RepetierConnectionError(
+                    "Injected aiohttp ClientSession is closed"
+                )
+            return self._session
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession()
-            self._external_session = False
         return self._session
 
     async def __aenter__(self) -> Self:
@@ -246,11 +289,12 @@ class RepetierClient:
         """Fetch server metadata from the /printer/info HTTP endpoint."""
         session = self._get_session()
         url = f"{self._http_base_url}/printer/info"
-        headers = {"x-api-key": self._api_key}
         try:
             async with (
                 asyncio.timeout(self._request_timeout),
-                session.get(url, headers=headers, ssl=self._ssl_param) as response,
+                session.get(
+                    url, headers=self.auth_headers, **self._ssl_kwargs()
+                ) as response,
             ):
                 if response.status in (401, 403):
                     raise RepetierAuthenticationError(
@@ -279,18 +323,14 @@ class RepetierClient:
         return info
 
     def get_webcam_snapshot_url(self, slug: str, *, cam_index: int = 0) -> str:
-        """Return Repetier-Server's proxied JPEG snapshot URL for a printer webcam."""
-        return (
-            f"{self._http_base_url}/printer/camjpg/{slug}"
-            f"?cam={cam_index}&apikey={self._api_key}"
-        )
+        """Return Repetier-Server's proxied JPEG snapshot URL (header auth)."""
+        encoded_slug = quote(slug, safe="")
+        return f"{self._http_base_url}/printer/camjpg/{encoded_slug}?cam={cam_index}"
 
     def get_webcam_stream_url(self, slug: str, *, cam_index: int = 0) -> str:
-        """Return Repetier-Server's proxied MJPEG stream URL for a printer webcam."""
-        return (
-            f"{self._http_base_url}/printer/cammjpg/{slug}"
-            f"?cam={cam_index}&apikey={self._api_key}"
-        )
+        """Return Repetier-Server's proxied MJPEG stream URL (header auth)."""
+        encoded_slug = quote(slug, safe="")
+        return f"{self._http_base_url}/printer/cammjpg/{encoded_slug}?cam={cam_index}"
 
     async def async_get_printer_webcam_snapshot(
         self, slug: str, *, cam_index: int = 0
@@ -303,11 +343,11 @@ class RepetierClient:
     async def async_fetch_webcam_snapshot(self, url: str) -> bytes:
         """Fetch raw image bytes from a printer webcam snapshot URL."""
         session = self._get_session()
-        headers = {"x-api-key": self._api_key}
+        headers = self.auth_headers if self._is_same_origin(url) else None
         try:
             async with (
                 asyncio.timeout(self._request_timeout),
-                session.get(url, headers=headers, ssl=self._ssl_param) as response,
+                session.get(url, headers=headers, **self._ssl_kwargs()) as response,
             ):
                 if response.status in (401, 403):
                     raise RepetierAuthenticationError(
@@ -320,51 +360,51 @@ class RepetierClient:
                 return await response.read()
         except (aiohttp.ClientError, TimeoutError) as err:
             raise RepetierConnectionError(
-                f"Failed to fetch webcam snapshot from {url}"
+                f"Failed to fetch webcam snapshot from {_sanitize_url(url)}"
             ) from err
 
     async def async_connect(self) -> None:
         """Connect over WebSocket and load initial server and printer state."""
-        if self.connected:
-            return
+        async with self._connect_lock:
+            if self.connected:
+                return
 
-        session = self._get_session()
-        headers = {"x-api-key": self._api_key}
-        params = {"apikey": self._api_key}
-        try:
-            async with asyncio.timeout(self._request_timeout):
-                ws = await session.ws_connect(
-                    self._ws_url,
-                    params=params,
-                    headers=headers,
-                    ssl=self._ssl_param,
-                )
-        except aiohttp.WSServerHandshakeError as err:
-            if err.status in (401, 403):
-                raise RepetierAuthenticationError(
-                    "Repetier-Server rejected WebSocket authentication"
+            session = self._get_session()
+            params = {"apikey": self._api_key}
+            try:
+                async with asyncio.timeout(self._request_timeout):
+                    ws = await session.ws_connect(
+                        self._ws_url,
+                        params=params,
+                        headers=self.auth_headers,
+                        **self._ssl_kwargs(),
+                    )
+            except aiohttp.WSServerHandshakeError as err:
+                if err.status in (401, 403):
+                    raise RepetierAuthenticationError(
+                        "Repetier-Server rejected WebSocket authentication"
+                    ) from err
+                raise RepetierConnectionError(
+                    f"WebSocket handshake failed with HTTP {err.status}"
                 ) from err
-            raise RepetierConnectionError(
-                f"WebSocket handshake failed with HTTP {err.status}"
-            ) from err
-        except (aiohttp.ClientError, TimeoutError) as err:
-            raise RepetierConnectionError(
-                f"Failed to open WebSocket connection to {self._ws_url}"
-            ) from err
+            except (aiohttp.ClientError, TimeoutError) as err:
+                raise RepetierConnectionError(
+                    f"Failed to open WebSocket connection to {self._ws_url}"
+                ) from err
 
-        self._ws = ws
-        self._reader_task = asyncio.create_task(
-            self._reader_loop(ws), name="aiorepetier-reader"
-        )
-        self._ping_task = asyncio.create_task(
-            self._ping_loop(), name="aiorepetier-ping"
-        )
+            self._ws = ws
+            self._reader_task = asyncio.create_task(
+                self._reader_loop(ws), name="aiorepetier-reader"
+            )
+            self._ping_task = asyncio.create_task(
+                self._ping_loop(), name="aiorepetier-ping"
+            )
 
-        try:
-            await self.async_refresh()
-        except Exception:
-            await self.async_disconnect()
-            raise
+            try:
+                await self.async_refresh()
+            except Exception:
+                await self.async_disconnect()
+                raise
 
     async def async_disconnect(self) -> None:
         """Close the active WebSocket connection and cancel background I/O tasks."""
@@ -428,11 +468,14 @@ class RepetierClient:
                 _LOGGER.error(
                     "Repetier-Server authentication failed; stopping listener"
                 )
-                self._notify_update_listeners()
                 raise
             except asyncio.CancelledError:
                 raise
-            except RepetierConnectionError as err:
+            except (
+                RepetierConnectionError,
+                RepetierResponseError,
+                RepetierCommandError,
+            ) as err:
                 _LOGGER.debug("Repetier-Server connection error: %s", err)
             except Exception:
                 _LOGGER.exception("Unexpected error in Repetier-Server listener")
@@ -621,8 +664,8 @@ class RepetierClient:
             "callback_id": callback_id,
         }
         try:
-            await self._ws.send_json(frame)
             async with asyncio.timeout(self._request_timeout):
+                await self._ws.send_json(frame)
                 response = await future
         except TimeoutError as err:
             raise RepetierCommandError(
@@ -701,10 +744,10 @@ class RepetierClient:
             existing = self._printers.get(slug)
             webcams = existing.webcams if existing is not None else ()
 
-            if include_configs and not webcams:
+            if include_configs:
                 try:
                     config_data = await self.async_get_printer_config(slug)
-                except RepetierCommandError:
+                except (RepetierCommandError, RepetierResponseError):
                     _LOGGER.debug("Could not fetch printer config for %s", slug)
                 else:
                     webcams = _extract_webcams(config_data)

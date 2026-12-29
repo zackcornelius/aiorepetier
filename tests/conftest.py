@@ -109,6 +109,7 @@ class FakeRepetierServer:
         }
         self.webcam_bytes = b"\xff\xd8\xff\xe0fake-jpeg-bytes"
         self.webcam_status = 200
+        self.last_webcam_headers: dict[str, str] = {}
         self.ws_handshake_status: int | None = None
         self.received_commands: list[dict[str, Any]] = []
         self.active_websockets: list[web.WebSocketResponse] = []
@@ -132,6 +133,7 @@ class FakeRepetierServer:
         return web.json_response(self.info_payload)
 
     async def _handle_webcam(self, request: web.Request) -> web.Response:
+        self.last_webcam_headers = dict(request.headers)
         if self.webcam_status != 200:
             return web.Response(status=self.webcam_status, text="error")
         return web.Response(body=self.webcam_bytes, content_type="image/jpeg")
