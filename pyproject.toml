@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "aiorepetier"
-version = "0.1.1"
+version = "0.1.2"
 description = "Asynchronous Python client for Repetier-Server using aiohttp WebSockets and REST."
 readme = "README.md"
 license = "MIT"
